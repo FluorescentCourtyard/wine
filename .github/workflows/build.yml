@@ -37,11 +37,14 @@ jobs:
       SOURCE_DIR: ${{ github.workspace }}/WineForge
       BUILD_DIR: ${{ github.workspace }}/build
       INSTALL_DIR: ${{ github.workspace }}/stage/install
-      MINGW_DIR: ${{ runner.temp }}/llvm-mingw
       BUNDLER: ${{ github.workspace }}/workflow-src/.github/scripts/bundle-runtime.py
-      DLOPEN_MANIFEST: ${{ runner.temp }}/wine-dlopen.tsv
 
     steps:
+      - name: Set runner temporary paths
+        run: |
+          printf 'MINGW_DIR=%s/llvm-mingw\nDLOPEN_MANIFEST=%s/wine-dlopen.tsv\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: Check out the packaging scripts
         uses: actions/checkout@v6
         with:
