@@ -1,6 +1,6 @@
 name: Build WineForge
 
-'on':
+on:
   workflow_dispatch:
     inputs:
       wine_ref:
