@@ -256,6 +256,7 @@ jobs:
           shasum -a 256 "$PACKAGE_NAME.tar.gz" > "$PACKAGE_NAME.tar.gz.sha256"
 
       - name: Test the relocated archive and Wine fonts
+        id: relocated_test
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/artifacts"
@@ -265,6 +266,22 @@ jobs:
           tar -xzf "$PACKAGE_NAME.tar.gz" -C "$smoke"
           [[ -z "$(/usr/bin/find "$smoke/install" -xattrname com.apple.quarantine -print)" ]]
           python3 "$BUNDLER" audit "$smoke/install"
+          for path in lib/wine/x86_64-unix/ntdll.so \
+                      lib/wine/x86_64-windows/wineboot.exe share/wine/wine.inf; do
+            if [[ ! -f "$smoke/install/$path" ]]; then
+              echo "::error::Missing Wine bootstrap file: $path"
+              exit 1
+            fi
+          done
+          for pe_arch in x86_64 i386; do
+            for dll in ntdll kernel32 kernelbase; do
+              path="lib/wine/$pe_arch-windows/$dll.dll"
+              if [[ ! -f "$smoke/install/$path" ]]; then
+                echo "::error::Missing Wine bootstrap file: $path"
+                exit 1
+              fi
+            done
+          done
           if [[ -f "$smoke/install/lib/d3dmetal/GPTK-License.rtf" ]]; then
             "$smoke/install/bin/wineforge" --version
           fi
@@ -301,24 +318,39 @@ jobs:
               "TMPDIR": os.environ["RUNNER_TEMP"],
               "WINEPREFIX": str(root / "prefix"),
               "WINEDLLOVERRIDES": "mscoree,mshtml=",
+              "WINEDEBUG": "err+all,warn+module",
               "DYLD_FALLBACK_LIBRARY_PATH": str(root / "empty"),
               "DYLD_PRINT_LIBRARIES": "1",
           }
 
+          def report(log):
+              relevant = [
+                  line for line in log.read_text(errors="replace").splitlines()
+                  if not line.startswith("dyld[") or re.search(
+                      r"library not loaded|symbol not found|image not found|reason:|referenced from:",
+                      line, re.I,
+                  )
+              ]
+              print("\n".join(relevant[-150:]) or "No Wine errors in the filtered log.", flush=True)
+
           def wine(*args):
               log = root / (Path(args[0]).name + ".log")
-              with log.open("wb") as output:
-                  result = subprocess.run([bin_dir / "wine", *args], env=environment, cwd=root,
-                                          stdout=output, stderr=subprocess.STDOUT, timeout=180)
-              text = log.read_text(errors="replace")
+              try:
+                  with log.open("wb") as output:
+                      result = subprocess.run([bin_dir / "wine", *args], env=environment, cwd=root,
+                                              stdout=output, stderr=subprocess.STDOUT, timeout=180)
+              except subprocess.TimeoutExpired:
+                  report(log)
+                  raise
               if result.returncode:
-                  print(text[-12000:], flush=True)
+                  print(f"Wine {' '.join(args)} exited with status {result.returncode}.", flush=True)
+                  report(log)
                   result.check_returncode()
-              return text
+              return log.read_text(errors="replace")
 
           try:
               wine("--version")
-              boot = wine("wineboot", "-u")
+              boot = wine("wineboot", "--init")
               if re.search(r"Error running .*winemenubuilder\.exe", boot, re.I):
                   raise SystemExit(boot[-12000:])
               for arch in ("x86_64", "i686"):
@@ -332,8 +364,21 @@ jobs:
                   if sys.argv[2] in boot + log:
                       raise SystemExit("Wine accessed the original staging path.")
           finally:
-              subprocess.run([bin_dir / "wineserver", "-k"], env=environment, timeout=20, check=False)
+              try:
+                  subprocess.run([bin_dir / "wineserver", "-k"], env=environment, timeout=20,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+              except (OSError, subprocess.TimeoutExpired) as exc:
+                  print(f"Could not stop the test wineserver: {exc}", flush=True)
           PY
+
+      - name: Upload relocated Wine diagnostics
+        if: failure() && steps.relocated_test.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wineforge-relocation-logs
+          path: ${{ runner.temp }}/relocated WineForge/*.log
+          if-no-files-found: ignore
+          retention-days: ${{ inputs.artifact_retention }}
 
       - name: Upload WineForge
         uses: actions/upload-artifact@v4
