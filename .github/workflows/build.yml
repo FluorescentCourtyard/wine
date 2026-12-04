@@ -1,305 +1,344 @@
-
 name: Build WineForge
 
-on:
+'on':
   workflow_dispatch:
     inputs:
       wine_ref:
-        description: "WineForge branch, tag or commit"
-        required: true
-        default: "main"
+        description: WineForge branch, tag or commit
         type: string
-
+        required: true
+        default: main
       build_jobs:
-        description: "Parallel build jobs"
-        required: true
-        default: "4"
+        description: Parallel compiler jobs
         type: choice
-        options:
-          - "2"
-          - "3"
-          - "4"
-
+        options: ['2', '3', '4']
+        default: '4'
       artifact_retention:
-        description: "Artifact retention (days)"
-        required: true
-        default: "30"
+        description: Artifact retention in days
         type: choice
-        options:
-          - "7"
-          - "14"
-          - "30"
-          - "60"
-          - "90"
+        options: ['7', '14', '30', '60', '90']
+        default: '30'
+      gptk_sha256:
+        description: SHA-256 of the authorized GPTK runtime archive. Leave blank for a local runtime.
+        type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: wineforge-manual-build
-  cancel-in-progress: false
-
 jobs:
   build:
-    name: Build WineForge (GPTK / DXMT ready)
     runs-on: macos-15-intel
     timeout-minutes: 360
-
+    defaults:
+      run:
+        shell: bash
     env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
       SOURCE_DIR: ${{ github.workspace }}/WineForge
       BUILD_DIR: ${{ github.workspace }}/build
-      INSTALL_DIR: ${{ github.workspace }}/build/install
-      LLVM_MINGW_DIR: ${{ github.workspace }}/llvm-mingw
+      INSTALL_DIR: ${{ github.workspace }}/stage/install
+      MINGW_DIR: ${{ runner.temp }}/llvm-mingw
+      BUNDLER: ${{ github.workspace }}/workflow-src/.github/scripts/bundle-runtime.py
+      DLOPEN_MANIFEST: ${{ runner.temp }}/wine-dlopen.tsv
 
     steps:
-      # 1. Checkout WineForge
-      - name: Checkout WineForge
-        uses: actions/checkout@v4
+      - name: Check out the packaging scripts
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-src
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Check out WineForge
+        uses: actions/checkout@v6
         with:
           repository: Alien4042x/WineForge
           ref: ${{ inputs.wine_ref }}
           path: WineForge
-          fetch-depth: 1
+          persist-credentials: false
 
-      # 2. Verify build environment
-      - name: Verify environment
-        run: |
-          set -euo pipefail
-
-          echo "=== macOS ==="
-          sw_vers
-
-          echo "=== Architecture ==="
-          uname -m
-
-          if [[ "$(uname -m)" != "x86_64" ]]; then
-            echo "::error::This build requires an Intel runner."
-            exit 1
-          fi
-
-          echo "=== Xcode ==="
-          xcode-select -p
-
-          echo "=== Homebrew ==="
-          /usr/local/bin/brew --version
-
-      # 3. Install dependencies
       - name: Install build dependencies
         run: |
           set -euo pipefail
+          [[ "$(uname -m)" == x86_64 ]]
+          xcodebuild -version
+          /usr/local/bin/brew install bison pkgconf ffmpeg freetype gettext gnutls sdl2 molten-vk
+          printf '%s\n' '/usr/local/opt/bison/bin' >> "$GITHUB_PATH"
 
-          export PATH="/usr/local/bin:/usr/local/sbin:$PATH"
+          tag=20261202
+          asset="llvm-mingw-${tag}-ucrt-macos-universal.tar.xz"
+          archive="$RUNNER_TEMP/$asset"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$tag/$asset" -o "$archive"
+          printf '%s  %s\n' cbf33e0d169989c45f250c01e22f6db85471def1c53474a9b408419de2f2e4fa "$archive" |
+            shasum -a 256 -c -
+          mkdir -p "$MINGW_DIR"
+          tar -xJf "$archive" -C "$MINGW_DIR" --strip-components=1
+          printf '%s\n' "$MINGW_DIR/bin" >> "$GITHUB_PATH"
 
-          brew install \
-            bison \
-            pkg-config \
-            ffmpeg \
-            freetype \
-            gettext \
-            gnutls \
-            gstreamer \
-            sdl2
-
-          echo "/usr/local/opt/bison/bin" >> "$GITHUB_PATH"
-          echo "/usr/local/bin" >> "$GITHUB_PATH"
-
-      # 4. Download llvm-mingw
-      - name: Install llvm-mingw
-        shell: bash
+      - name: Configure the x86_64 WoW64 build
         run: |
           set -euo pipefail
-
-          mkdir -p "$LLVM_MINGW_DIR"
-
-          RELEASE_JSON="$(mktemp)"
-
-          curl -fL \
-            https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest \
-            -o "$RELEASE_JSON"
-
-          ASSET_URL="$(
-            jq -r '
-              [
-                .assets[]
-                | select(
-                    .name
-                    | test("macos-universal.*\\.tar\\.xz$")
-                  )
-              ][0].browser_download_url // empty
-            ' "$RELEASE_JSON"
-          )"
-
-          if [[ -z "$ASSET_URL" ]]; then
-            echo "::error::Could not find macOS llvm-mingw release."
-            jq -r '.assets[].name' "$RELEASE_JSON"
-            exit 1
-          fi
-
-          ARCHIVE="$RUNNER_TEMP/llvm-mingw.tar.xz"
-
-          curl -fL "$ASSET_URL" -o "$ARCHIVE"
-
-          tar -xJf "$ARCHIVE" \
-            -C "$LLVM_MINGW_DIR" \
-            --strip-components=1
-
-          echo "$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
-
-          echo "LLVM_MINGW_DIR=$LLVM_MINGW_DIR" \
-            >> "$GITHUB_ENV"
-
-          ls "$LLVM_MINGW_DIR/bin"
-
-      # 5. Configure Wine
-      - name: Configure WineForge
-        shell: bash
-        run: |
-          set -euo pipefail
-
           mkdir -p "$BUILD_DIR"
           cd "$BUILD_DIR"
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/local/opt/ffmpeg/lib/pkgconfig:/usr/local/opt/freetype/lib/pkgconfig:/usr/local/opt/gnutls/lib/pkgconfig:/usr/local/opt/sdl2/lib/pkgconfig"
+          export LDFLAGS="-Wl,-headerpad_max_install_names -L/usr/local/lib -L/usr/local/opt/molten-vk/lib"
+          export CFLAGS="-O2 -g0" CROSSCFLAGS="-O2 -g0"
+          # Use MoltenVK directly so the runtime needs no external Vulkan ICD manifest.
+          export ac_cv_lib_soname_vulkan=
+          "$SOURCE_DIR/configure" \
+            --build=x86_64-apple-darwin --enable-archs=i386,x86_64 \
+            --prefix=/opt/wineforge --disable-tests --disable-winedbg \
+            --without-alsa --without-capi --with-coreaudio --with-cups \
+            --without-dbus --with-ffmpeg --without-fontconfig --with-freetype \
+            --with-gettext --without-gettextpo --without-gphoto --with-gnutls \
+            --without-gssapi --without-gstreamer --without-inotify --without-krb5 \
+            --with-mingw --without-netapi --with-opencl --without-opengl \
+            --without-oss --with-pcap --without-pcsclite --with-pthread \
+            --without-pulse --without-sane --with-sdl --without-udev \
+            --without-usb --without-v4l2 --with-vulkan --without-wayland --without-x
+          python3 "$BUNDLER" configure include/config.h "$DLOPEN_MANIFEST"
 
-          export PATH="/usr/local/opt/bison/bin:/usr/local/bin:$LLVM_MINGW_DIR/bin:$PATH"
-          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/local/opt/ffmpeg/lib/pkgconfig:/usr/local/opt/freetype/lib/pkgconfig:/usr/local/opt/gnutls/lib/pkgconfig:/usr/local/opt/gstreamer/lib/pkgconfig:/usr/local/opt/sdl2/lib/pkgconfig"
-
-          arch -x86_64 "$SOURCE_DIR/configure" \
-            --build=x86_64-apple-darwin \
-            --enable-archs=i386,x86_64 \
-            --prefix="$INSTALL_DIR" \
-            --disable-tests \
-            --disable-winedbg \
-            --disable-winemenubuilder \
-            --without-alsa \
-            --without-capi \
-            --with-coreaudio \
-            --with-cups \
-            --without-dbus \
-            --with-ffmpeg \
-            --without-fontconfig \
-            --with-freetype \
-            --with-gettext \
-            --without-gettextpo \
-            --without-gphoto \
-            --with-gnutls \
-            --without-gssapi \
-            --with-gstreamer \
-            --without-inotify \
-            --without-krb5 \
-            --with-mingw \
-            --without-netapi \
-            --with-opencl \
-            --without-opengl \
-            --without-oss \
-            --with-pcap \
-            --without-pcsclite \
-            --with-pthread \
-            --without-pulse \
-            --without-sane \
-            --with-sdl \
-            --without-udev \
-            --without-usb \
-            --without-v4l2 \
-            --without-vulkan \
-            --without-wayland \
-            --without-x
-
-      # 6. Compile Wine
-      - name: Build WineForge
+      - name: Compile and install WineForge
+        env:
+          BUILD_JOBS: ${{ inputs.build_jobs }}
         run: |
           set -euo pipefail
+          make -C "$BUILD_DIR" -j "$BUILD_JOBS"
+          make -C "$BUILD_DIR" install DESTDIR="$BUILD_DIR/dest"
+          mkdir -p "$(dirname "$INSTALL_DIR")"
+          mv "$BUILD_DIR/dest/opt/wineforge" "$INSTALL_DIR"
+          test -f "$INSTALL_DIR/lib/wine/x86_64-windows/winemenubuilder.exe"
+          python3 "$BUNDLER" bundle "$INSTALL_DIR" "$DLOPEN_MANIFEST"
 
-          cd "$BUILD_DIR"
-
-          make -j${{ inputs.build_jobs }}
-
-      # 7. Install Wine
-      - name: Install WineForge
+      - name: Set up GPTK and DXMT runtime selection
+        env:
+          GPTK_URL: ${{ secrets.GPTK_RUNTIME_ARCHIVE_URL }}
+          GPTK_SHA256: ${{ inputs.gptk_sha256 }}
         run: |
           set -euo pipefail
+          metadata="$INSTALL_DIR/share/wineforge"
+          mkdir -p "$metadata" "$INSTALL_DIR/lib/d3dmetal" "$INSTALL_DIR/lib/dxmt"
 
-          cd "$BUILD_DIR"
+          gptk=external
+          if [[ -n "$GPTK_SHA256" ]]; then
+            [[ "$GPTK_SHA256" =~ ^[[:xdigit:]]{64}$ ]] || {
+              echo "::error::gptk_sha256 must have 64 hexadecimal characters"
+              exit 1
+            }
+            [[ "$GPTK_URL" == https://* ]] || {
+              echo "::error::Set the GPTK_RUNTIME_ARCHIVE_URL secret to an HTTPS URL."
+              exit 1
+            }
+            archive="$RUNNER_TEMP/gptk.tar.gz"
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --retry 3 -o "$archive" "$GPTK_URL"
+            printf '%s  %s\n' "$(printf '%s' "$GPTK_SHA256" | tr 'A-F' 'a-f')" "$archive" |
+              shasum -a 256 -c -
+            python3 - "$archive" "$INSTALL_DIR/lib/d3dmetal" <<'PY'
+          import sys
+          import tarfile
 
-          make install
+          with tarfile.open(sys.argv[1], "r:gz") as archive:
+              archive.extractall(sys.argv[2], filter="data")
+          PY
+            gptk=bundled
+            runtime="$INSTALL_DIR/lib/d3dmetal"
+            test -f "$runtime/GPTK-License.rtf"
+            test -f "$runtime/external/libd3dshared.dylib"
+            test -d "$runtime/external/D3DMetal.framework"
+            test -f "$runtime/wine/x86_64-windows/d3d11.dll"
+            test -f "$runtime/wine/x86_64-windows/d3d12.dll"
+            test -f "$runtime/wine/x86_64-unix/d3d11.so"
+            python3 "$BUNDLER" audit "$INSTALL_DIR"
+          fi
 
-      # 8. Prepare runtime layout
-      - name: Prepare runtime directories
+          if [[ -f "$SOURCE_DIR/tools/dxmt/stage_builtin_dlls.py" ]]; then
+            cp "$SOURCE_DIR/tools/dxmt/stage_builtin_dlls.py" "$metadata/"
+          fi
+
+          cat > "$INSTALL_DIR/bin/wineforge" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          bin="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+          lib="${bin%/*}/lib"
+          export GRAPHICS_BACKEND="${GRAPHICS_BACKEND:-d3dmetal}"
+          case "$GRAPHICS_BACKEND" in
+            d3dmetal)
+              runtime="${D3DMETAL_RUNTIME_DIR:-$lib/d3dmetal}"
+              if [[ ! -f "$runtime/external/libd3dshared.dylib" ||
+                    ! -d "$runtime/external/D3DMetal.framework" ||
+                    ! -f "$runtime/wine/x86_64-windows/d3d11.dll" ||
+                    ! -f "$runtime/wine/x86_64-windows/d3d12.dll" ]]; then
+                echo "GPTK runtime missing or incomplete. Set D3DMETAL_RUNTIME_DIR to the directory containing external/ and wine/." >&2
+                exit 1
+              fi
+              export D3DMETAL_RUNTIME_DIR="$(cd -- "$runtime" && pwd -P)"
+              runtime="$D3DMETAL_RUNTIME_DIR"
+              export D3DMETAL_UNIXLIB_DIR="$runtime/wine/x86_64-unix"
+              export DYLD_FRAMEWORK_PATH="$runtime/external${DYLD_FRAMEWORK_PATH:+:$DYLD_FRAMEWORK_PATH}"
+              export DYLD_LIBRARY_PATH="$runtime/external:$D3DMETAL_UNIXLIB_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+              export WINEDLLPATH="$runtime/wine${WINEDLLPATH:+:$WINEDLLPATH}"
+              overrides='dxgi,d3d10,d3d10core,d3d11,d3d12=n,b'
+              ;;
+            dxmt)
+              runtime="${DXMT_RUNTIME_DIR:-$lib/dxmt}"
+              if [[ ! -f "$runtime/x86_64-unix/winemetal.so" ||
+                    ! -f "$runtime/i386-windows/dxgi.dll" ||
+                    ! -f "$runtime/x86_64-windows/d3d11.dll" ]]; then
+                echo "DXMT runtime missing or incomplete. See share/wineforge/RUNTIMES.txt." >&2
+                exit 1
+              fi
+              export DXMT_RUNTIME_DIR="$(cd -- "$runtime" && pwd -P)"
+              export DYLD_LIBRARY_PATH="$DXMT_RUNTIME_DIR/x86_64-unix${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+              overrides='dxgi,d3d10,d3d10core,d3d11,d3d12,winemetal=b'
+              ;;
+            *)
+              echo "Set GRAPHICS_BACKEND to d3dmetal or dxmt." >&2
+              exit 2
+              ;;
+          esac
+          export WINEDLLOVERRIDES="$overrides${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+          exec "$bin/wine" "$@"
+          SH
+          chmod 755 "$INSTALL_DIR/bin/wineforge"
+
+          cat > "$metadata/RUNTIMES.txt" <<'TXT'
+          Core Wine: install/bin/wine winecfg
+          GPTK: install/bin/wineforge /path/to/game.exe
+          GPTK expects Apple silicon with Rosetta and a macOS version supported by your GPTK.
+          Put the matching Apple evaluation runtime in install/lib/d3dmetal/ or set
+          D3DMETAL_RUNTIME_DIR to its lib directory (containing external/ and wine/).
+          Preserve the framework directory and symlinks. Obtain GPTK from Apple.
+          https://developer.apple.com/games/game-porting-toolkit/
+
+          DXMT: put a WineForge-compatible runtime in install/lib/dxmt/, using
+          i386-windows/, x86_64-windows/, and x86_64-unix/. Use matching PE files
+          and winemetal.so with portable native dependencies.
+          From the extracted archive directory, register both winemetal.dll files:
+            python3 install/share/wineforge/stage_builtin_dlls.py install
+          For an existing prefix, close its programs and run:
+            GRAPHICS_BACKEND=dxmt WINEPREFIX=/path/to/prefix install/bin/wineforge wineboot -u
+          Launch a D3D10 or D3D11 game:
+            GRAPHICS_BACKEND=dxmt WINEPREFIX=/path/to/prefix install/bin/wineforge /path/to/game.exe
+          The staging helper is included for source refs that provide it.
+          TXT
+
+          commit="$(git -C "$SOURCE_DIR" rev-parse HEAD)"
+          version="$(head -n 1 "$SOURCE_DIR/WINEFORGE_VERSION" 2>/dev/null || true)"
+          version="${version:-unknown}"
+          [[ "$version" =~ ^[A-Za-z0-9._-]+$ ]] || version=unknown
+          cp "$SOURCE_DIR/COPYING.LIB" "$metadata/"
+          {
+            printf 'Source: https://github.com/Alien4042x/WineForge/tree/%s\n' "$commit"
+            printf 'Version: %s\nGPTK: %s\nDefault launcher backend: D3DMetal\n' "$version" "$gptk"
+            printf 'Vulkan: MoltenVK\nMultimedia: FFmpeg\n'
+            printf 'Configured dlopen libraries:\n'
+            cut -f 1 "$DLOPEN_MANIFEST"
+          } > "$metadata/build-info.txt"
+          printf 'PACKAGE_NAME=wineforge-%s-%.8s-macos-x86_64\n' "$version" "$commit" >> "$GITHUB_ENV"
+
+      - name: Remove quarantine and archive the install tree
         run: |
           set -euo pipefail
-
-          mkdir -p "$INSTALL_DIR/lib/d3dmetal"
-          mkdir -p "$INSTALL_DIR/lib/dxmt"
-
-          cat > "$INSTALL_DIR/lib/d3dmetal/README.md" <<'EOF'
-          D3DMetal runtime directory.
-
-          Install a compatible Apple Game Porting Toolkit
-          D3DMetal runtime here.
-
-          Set D3DMETAL_RUNTIME_DIR to this directory.
-          EOF
-
-          cat > "$INSTALL_DIR/lib/dxmt/README.md" <<'EOF'
-          DXMT runtime directory.
-
-          Install a compatible DXMT runtime here.
-
-          Set DXMT_RUNTIME_DIR to this directory.
-          EOF
-
-      # 9. Write build metadata
-      - name: Generate build metadata
-        run: |
-          set -euo pipefail
-
-          mkdir -p "$INSTALL_DIR/share/wineforge"
-
-          COMMIT="$(git -C "$SOURCE_DIR" rev-parse HEAD)"
-          VERSION="$(cat "$SOURCE_DIR/WINEFORGE_VERSION" 2>/dev/null || echo unknown)"
-
-          cat > "$INSTALL_DIR/share/wineforge/build-info.txt" <<EOF
-          Project: WineForge
-          Version: $VERSION
-          Commit: $COMMIT
-          Source: https://github.com/Alien4042x/WineForge
-          Architecture: x86_64
-          WoW64: i386,x86_64
-          Graphics: D3DMetal / DXMT compatible
-          Default graphics backend: d3dmetal
-          GPTK runtime: external
-          DXMT runtime: external
-          Build date: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          EOF
-
-      # 10. Package
-      - name: Package WineForge
-        run: |
-          set -euo pipefail
-
-          VERSION="$(cat "$SOURCE_DIR/WINEFORGE_VERSION" 2>/dev/null || echo unknown)"
-          COMMIT="$(git -C "$SOURCE_DIR" rev-parse --short HEAD)"
-
-          PACKAGE_NAME="wineforge-${VERSION}-${COMMIT}-macos-x86_64"
-
+          if [[ -n "$(/usr/bin/find "$INSTALL_DIR" -xattrname com.apple.quarantine -print)" ]]; then
+            /usr/bin/xattr -r -d com.apple.quarantine "$INSTALL_DIR"
+          fi
+          [[ -z "$(/usr/bin/find "$INSTALL_DIR" -xattrname com.apple.quarantine -print)" ]]
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          cd "$GITHUB_WORKSPACE/artifacts"
+          /usr/bin/tar -czf "$PACKAGE_NAME.tar.gz" --no-xattrs --no-mac-metadata \
+            -C "$(dirname "$INSTALL_DIR")" install
+          shasum -a 256 "$PACKAGE_NAME.tar.gz" > "$PACKAGE_NAME.tar.gz.sha256"
 
-          tar -czf \
-            "$GITHUB_WORKSPACE/artifacts/${PACKAGE_NAME}.tar.gz" \
-            -C "$BUILD_DIR" install
+      - name: Test the relocated archive and Wine fonts
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/artifacts"
+          shasum -a 256 -c "$PACKAGE_NAME.tar.gz.sha256"
+          smoke="$RUNNER_TEMP/relocated WineForge"
+          mkdir -p "$smoke/home" "$smoke/empty"
+          tar -xzf "$PACKAGE_NAME.tar.gz" -C "$smoke"
+          [[ -z "$(/usr/bin/find "$smoke/install" -xattrname com.apple.quarantine -print)" ]]
+          python3 "$BUNDLER" audit "$smoke/install"
+          if [[ -f "$smoke/install/lib/d3dmetal/GPTK-License.rtf" ]]; then
+            "$smoke/install/bin/wineforge" --version
+          fi
 
-          shasum -a 256 \
-            "$GITHUB_WORKSPACE/artifacts/${PACKAGE_NAME}.tar.gz" \
-            > "$GITHUB_WORKSPACE/artifacts/${PACKAGE_NAME}.tar.gz.sha256"
+          cat > "$smoke/font-test.c" <<'C'
+          #include <windows.h>
 
-          echo "PACKAGE_NAME=$PACKAGE_NAME" >> "$GITHUB_ENV"
+          int main(void)
+          {
+              HDC dc = CreateCompatibleDC(NULL);
+              HFONT font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                        DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, CLIP_DEFAULT_PRECIS,
+                                        DEFAULT_QUALITY, DEFAULT_PITCH, L"Tahoma");
+              if (!dc || !font || !SelectObject(dc, font)) return 1;
+              return GetFontData(dc, 0, 0, NULL, 0) == GDI_ERROR ? 2 : 0;
+          }
+          C
+          for arch in x86_64 i686; do
+            "$MINGW_DIR/bin/$arch-w64-mingw32-clang" -o "$smoke/font-$arch.exe" "$smoke/font-test.c" -lgdi32
+          done
 
-      # 11. Upload artifact
-      - name: Upload WineForge artifact
+          python3 - "$smoke" "$INSTALL_DIR" <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          bin_dir = root / "install/bin"
+          environment = {
+              "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+              "HOME": str(root / "home"),
+              "TMPDIR": os.environ["RUNNER_TEMP"],
+              "WINEPREFIX": str(root / "prefix"),
+              "WINEDLLOVERRIDES": "mscoree,mshtml=",
+              "DYLD_FALLBACK_LIBRARY_PATH": str(root / "empty"),
+              "DYLD_PRINT_LIBRARIES": "1",
+          }
+
+          def wine(*args):
+              log = root / (Path(args[0]).name + ".log")
+              with log.open("wb") as output:
+                  result = subprocess.run([bin_dir / "wine", *args], env=environment, cwd=root,
+                                          stdout=output, stderr=subprocess.STDOUT, timeout=180)
+              text = log.read_text(errors="replace")
+              if result.returncode:
+                  print(text[-12000:], flush=True)
+                  result.check_returncode()
+              return text
+
+          try:
+              wine("--version")
+              boot = wine("wineboot", "-u")
+              if re.search(r"Error running .*winemenubuilder\.exe", boot, re.I):
+                  raise SystemExit(boot[-12000:])
+              for arch in ("x86_64", "i686"):
+                  log = wine(f"font-{arch}.exe")
+                  if "Wine cannot find the FreeType" in boot + log or not re.search(
+                      r"/install/lib/portable/libfreetype[^\n]*\.dylib", boot + log
+                  ):
+                      raise SystemExit("FreeType did not load from the archive.\n" + log[-12000:])
+                  if re.search(r"/usr/local/(?:Cellar|opt|lib)/[^\n]*\.(?:dylib|so)", boot + log):
+                      raise SystemExit("Wine loaded a runner library.\n" + (boot + log)[-12000:])
+                  if sys.argv[2] in boot + log:
+                      raise SystemExit("Wine accessed the original staging path.")
+          finally:
+              subprocess.run([bin_dir / "wineserver", "-k"], env=environment, timeout=20, check=False)
+          PY
+
+      - name: Upload WineForge
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PACKAGE_NAME }}
-          path: artifacts/*
+          path: |
+            artifacts/${{ env.PACKAGE_NAME }}.tar.gz
+            artifacts/${{ env.PACKAGE_NAME }}.tar.gz.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: ${{ inputs.artifact_retention }}
