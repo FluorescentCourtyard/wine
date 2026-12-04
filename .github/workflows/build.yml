@@ -29,6 +29,9 @@ jobs:
   build:
     runs-on: macos-15-intel
     timeout-minutes: 360
+    outputs:
+      package_name: ${{ steps.runtime.outputs.package_name }}
+      staged_install: ${{ steps.runtime.outputs.staged_install }}
     defaults:
       run:
         shell: bash
@@ -96,7 +99,7 @@ jobs:
             --without-alsa --without-capi --with-coreaudio --with-cups \
             --without-dbus --with-ffmpeg --without-fontconfig --with-freetype \
             --with-gettext --without-gettextpo --without-gphoto --with-gnutls \
-            --without-gssapi --without-gstreamer --without-inotify --without-krb5 \
+            --without-gssapi --with-gstreamer --without-inotify --without-krb5 \
             --with-mingw --without-netapi --with-opencl --without-opengl \
             --without-oss --with-pcap --without-pcsclite --with-pthread \
             --without-pulse --without-sane --with-sdl --without-udev \
@@ -116,6 +119,7 @@ jobs:
           python3 "$BUNDLER" bundle "$INSTALL_DIR" "$DLOPEN_MANIFEST"
 
       - name: Set up GPTK and DXMT runtime selection
+        id: runtime
         env:
           GPTK_URL: ${{ secrets.GPTK_RUNTIME_ARCHIVE_URL }}
           GPTK_SHA256: ${{ inputs.gptk_sha256 }}
@@ -240,7 +244,9 @@ jobs:
             printf 'Configured dlopen libraries:\n'
             cut -f 1 "$DLOPEN_MANIFEST"
           } > "$metadata/build-info.txt"
-          printf 'PACKAGE_NAME=wineforge-%s-%.8s-macos-x86_64\n' "$version" "$commit" >> "$GITHUB_ENV"
+          package_name="$(printf 'wineforge-%s-%.8s-macos-x86_64' "$version" "$commit")"
+          printf 'PACKAGE_NAME=%s\n' "$package_name" >> "$GITHUB_ENV"
+          printf 'package_name=%s\nstaged_install=%s\n' "$package_name" "$INSTALL_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Remove quarantine and archive the install tree
         run: |
@@ -255,38 +261,10 @@ jobs:
             -C "$(dirname "$INSTALL_DIR")" install
           shasum -a 256 "$PACKAGE_NAME.tar.gz" > "$PACKAGE_NAME.tar.gz.sha256"
 
-      - name: Test the relocated archive and Wine fonts
-        id: relocated_test
+      - name: Compile the Windows font probes
         run: |
           set -euo pipefail
-          cd "$GITHUB_WORKSPACE/artifacts"
-          shasum -a 256 -c "$PACKAGE_NAME.tar.gz.sha256"
-          smoke="$RUNNER_TEMP/relocated WineForge"
-          mkdir -p "$smoke/home" "$smoke/empty"
-          tar -xzf "$PACKAGE_NAME.tar.gz" -C "$smoke"
-          [[ -z "$(/usr/bin/find "$smoke/install" -xattrname com.apple.quarantine -print)" ]]
-          python3 "$BUNDLER" audit "$smoke/install"
-          for path in lib/wine/x86_64-unix/ntdll.so \
-                      lib/wine/x86_64-windows/wineboot.exe share/wine/wine.inf; do
-            if [[ ! -f "$smoke/install/$path" ]]; then
-              echo "::error::Missing Wine bootstrap file: $path"
-              exit 1
-            fi
-          done
-          for pe_arch in x86_64 i386; do
-            for dll in ntdll kernel32 kernelbase; do
-              path="lib/wine/$pe_arch-windows/$dll.dll"
-              if [[ ! -f "$smoke/install/$path" ]]; then
-                echo "::error::Missing Wine bootstrap file: $path"
-                exit 1
-              fi
-            done
-          done
-          if [[ -f "$smoke/install/lib/d3dmetal/GPTK-License.rtf" ]]; then
-            "$smoke/install/bin/wineforge" --version
-          fi
-
-          cat > "$smoke/font-test.c" <<'C'
+          cat > "$RUNNER_TEMP/font-test.c" <<'C'
           #include <windows.h>
 
           int main(void)
@@ -300,10 +278,79 @@ jobs:
           }
           C
           for arch in x86_64 i686; do
-            "$MINGW_DIR/bin/$arch-w64-mingw32-clang" -o "$smoke/font-$arch.exe" "$smoke/font-test.c" -lgdi32
+            "$MINGW_DIR/bin/$arch-w64-mingw32-clang" -o "$GITHUB_WORKSPACE/artifacts/font-$arch.exe" \
+              "$RUNNER_TEMP/font-test.c" -lgdi32
           done
 
-          python3 - "$smoke" "$INSTALL_DIR" <<'PY'
+      - name: Transfer build to the Rosetta test job
+        uses: actions/upload-artifact@v4
+        with:
+          name: wineforge-candidate
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  test-rosetta:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      PACKAGE_NAME: ${{ needs.build.outputs.package_name }}
+      STAGED_INSTALL: ${{ needs.build.outputs.staged_install }}
+      BUNDLER: ${{ github.workspace }}/workflow-src/.github/scripts/bundle-runtime.py
+    steps:
+      - name: Check out the packaging scripts
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-src
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Enable Rosetta
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == arm64 ]]
+          if ! /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+          fi
+          [[ "$(/usr/bin/arch -x86_64 /usr/bin/uname -m)" == x86_64 ]]
+
+      - name: Download the build candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: wineforge-candidate
+          path: artifacts
+
+      - name: Test the relocated archive and Wine fonts under Rosetta
+        id: relocated_test
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/artifacts"
+          shasum -a 256 -c "$PACKAGE_NAME.tar.gz.sha256"
+          smoke="$RUNNER_TEMP/relocated WineForge"
+          mkdir -p "$smoke/home" "$smoke/empty"
+          tar -xzf "$PACKAGE_NAME.tar.gz" -C "$smoke"
+          cp font-x86_64.exe font-i686.exe "$smoke/"
+          [[ -z "$(/usr/bin/find "$smoke/install" -xattrname com.apple.quarantine -print)" ]]
+          python3 "$BUNDLER" audit "$smoke/install"
+          for path in lib/wine/x86_64-unix/ntdll.so \
+                      lib/wine/x86_64-windows/wineboot.exe share/wine/wine.inf \
+                      lib/wine/{x86_64,i386}-windows/{ntdll,kernel32,kernelbase}.dll; do
+            if [[ ! -f "$smoke/install/$path" ]]; then
+              echo "::error::Missing Wine bootstrap file: $path"
+              exit 1
+            fi
+          done
+          if [[ -f "$smoke/install/lib/d3dmetal/GPTK-License.rtf" ]]; then
+            "$smoke/install/bin/wineforge" --version
+          fi
+
+          python3 - "$smoke" "$STAGED_INSTALL" <<'PY'
           import os
           import re
           import subprocess
@@ -359,7 +406,7 @@ jobs:
                       r"/install/lib/portable/libfreetype[^\n]*\.dylib", boot + log
                   ):
                       raise SystemExit("FreeType did not load from the archive.\n" + log[-12000:])
-                  if re.search(r"/usr/local/(?:Cellar|opt|lib)/[^\n]*\.(?:dylib|so)", boot + log):
+                  if re.search(r"/(?:usr/local|opt/homebrew)/(?:Cellar|opt|lib)/[^\n]*\.(?:dylib|so)", boot + log):
                       raise SystemExit("Wine loaded a runner library.\n" + (boot + log)[-12000:])
                   if sys.argv[2] in boot + log:
                       raise SystemExit("Wine accessed the original staging path.")
