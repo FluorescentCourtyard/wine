@@ -69,7 +69,7 @@ jobs:
           set -euo pipefail
           [[ "$(uname -m)" == x86_64 ]]
           xcodebuild -version
-          /usr/local/bin/brew install bison pkgconf ffmpeg freetype gettext gnutls sdl2 molten-vk
+          /usr/local/bin/brew install bison pkgconf ffmpeg freetype gettext gnutls sdl2 molten-vk gstreamer
           printf '%s\n' '/usr/local/opt/bison/bin' >> "$GITHUB_PATH"
 
           tag=20261202
