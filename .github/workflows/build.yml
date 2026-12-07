@@ -103,7 +103,7 @@ jobs:
             --with-mingw --without-netapi --with-opencl --without-opengl \
             --without-oss --with-pcap --without-pcsclite --with-pthread \
             --without-pulse --without-sane --with-sdl --without-udev \
-            --without-usb --without-v4l2 --without-vulkan --without-wayland --without-x
+            --without-usb --without-v4l2 --with-vulkan --without-wayland --without-x
           python3 "$BUNDLER" configure include/config.h "$DLOPEN_MANIFEST"
           python3 "$BUNDLER" configure-gstreamer "$SOURCE_DIR/dlls/winegstreamer/unixlib.c"
 
@@ -278,6 +278,40 @@ jobs:
           package_name="$(printf 'wineforge-%s-%.8s-macos-x86_64' "$version" "$commit")"
           printf 'PACKAGE_NAME=%s\n' "$package_name" >> "$GITHUB_ENV"
           printf 'package_name=%s\nstaged_install=%s\n' "$package_name" "$INSTALL_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Bundle the matching Wine Mono installer
+        run: |
+          set -euo pipefail
+          mono_info="$(python3 - "$SOURCE_DIR/dlls/appwiz.cpl/addons.c" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          source = Path(sys.argv[1]).read_text()
+          versions = re.findall(r'^\s*#\s*define[ \t]+MONO_VERSION[ \t]+"([0-9]+(?:\.[0-9]+)+)"', source, re.M)
+          x86 = re.findall(r'^\s*#\s*define[ \t]+MONO_ARCH[ \t]+"x86"[ \t]*\n'
+                           r'[ \t]*#\s*define[ \t]+MONO_SHA[ \t]+"([a-fA-F0-9]{64})"', source, re.M)
+          hashes = x86 or re.findall(r'^\s*#\s*define[ \t]+MONO_SHA[ \t]+"([a-fA-F0-9]{64})"', source, re.M)
+          if len(versions) != 1 or len(hashes) != 1:
+              raise SystemExit("Cannot determine a unique Wine Mono version and x86 SHA-256.")
+          print(versions[0], hashes[0].lower())
+          PY
+          )"
+          read -r version digest <<< "$mono_info"
+          installer="wine-mono-$version-x86.msi"
+          url="https://dl.winehq.org/wine/wine-mono/$version/$installer"
+          mirror="https://github.com/wine-mono/wine-mono/releases/download/wine-mono-$version/$installer"
+          metadata="$INSTALL_DIR/share/wineforge"
+          mkdir -p "$INSTALL_DIR/share/wine/mono"
+          cd "$INSTALL_DIR/share/wine/mono"
+          if ! curl --fail --silent --show-error --location --retry 3 --proto '=https' -o "$installer" "$url"; then
+            curl --fail --silent --show-error --location --retry 3 --proto '=https' -o "$installer" "$mirror"
+          fi
+          printf '%s  %s\n' "$digest" "$installer" > "$metadata/wine-mono.sha256"
+          shasum -a 256 -c "$metadata/wine-mono.sha256"
+          printf 'Wine Mono: %s (x86 MSI)\nWine Mono source and release: %s\n' \
+            "$version" "https://github.com/wine-mono/wine-mono/releases/tag/wine-mono-$version" \
+            >> "$metadata/build-info.txt"
 
       - name: Remove quarantine and archive the install tree
         run: |
