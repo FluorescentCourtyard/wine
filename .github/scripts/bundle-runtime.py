@@ -17,6 +17,13 @@ DYLD_COMMANDS = {
 }
 MAGIC = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe",
          b"\xca\xfe\xba\xbf", b"\xbe\xba\xfe\xca", b"\xbf\xba\xfe\xca"}
+GST_REQUIRED = (
+    "app", "audioconvert", "audioresample", "coreelements", "isomp4", "libav",
+    "playback", "typefindfunctions", "videoconvertscale",
+)
+GST_OPTIONAL = (
+    "asf", "audioparsers", "flac", "matroska", "ogg", "opus", "videoparsersbad", "vorbis", "vpx",
+)
 
 
 def run(*args):
@@ -79,6 +86,41 @@ def configure_dlopen(config, manifest):
     manifest.write_text("".join(f"{alias}\t{source}\n" for alias, source in sorted(libraries.items())))
 
 
+def configure_gstreamer(source):
+    """Make the installed Wine module discover its plugins even via plain bin/wine."""
+    text = source.read_text()
+    header = '#include "config.h"'
+    init = '    if (!gst_init_check(&argc, &argv, &err))'
+    if text.count(header) != 1 or text.count(init) != 1:
+        raise ValueError(f"Cannot locate the GStreamer initialization in {source}")
+    text = text.replace(header, header + "\n\n#ifdef __APPLE__\n#include <dlfcn.h>\n#endif")
+    text = text.replace(init, """#ifdef __APPLE__
+    {
+        Dl_info module;
+
+        if (dladdr(wg_init_gstreamer, &module))
+        {
+            gchar *parent = g_path_get_dirname(module.dli_fname);
+            gchar *dir = g_canonicalize_filename(parent, NULL);
+            gchar *plugins = g_canonicalize_filename("../../portable/gstreamer-1.0", dir);
+            gchar *scanner = g_canonicalize_filename("../../portable/gst-plugin-scanner", dir);
+
+            if (g_file_test(plugins, G_FILE_TEST_IS_DIR))
+                g_setenv("GST_PLUGIN_SYSTEM_PATH_1_0", plugins, FALSE);
+            if (g_file_test(scanner, G_FILE_TEST_IS_EXECUTABLE))
+                g_setenv("GST_PLUGIN_SCANNER_1_0", scanner, FALSE);
+            g_free(scanner);
+            g_free(plugins);
+            g_free(dir);
+            g_free(parent);
+        }
+    }
+#endif
+
+""" + init)
+    source.write_text(text)
+
+
 def audit(root, include_gptk=False):
     for path in root.rglob("*"):
         if path.is_symlink():
@@ -118,11 +160,18 @@ def audit(root, include_gptk=False):
                 raise ValueError(f"{path}: unresolved or external dependency {name}")
 
 
-def bundle(root, manifest):
+def bundle(root, manifest, gstreamer=None):
     lib = root / "lib/portable"
     lib.mkdir(parents=True)
     queue = deque((path, path) for path in root.rglob("*") if macho(path))
     copied = {}
+
+    def stage_binary(source, destination):
+        if not source.is_relative_to(BREW) or not macho(source):
+            raise ValueError(f"Missing or invalid Homebrew Mach-O file: {source}")
+        shutil.copyfile(source, destination)
+        destination.chmod(0o755)
+        queue.append((destination, source))
 
     def copy_library(source):
         source = source.resolve(strict=True)
@@ -133,10 +182,8 @@ def bundle(root, manifest):
             if copied[destination] != source:
                 raise ValueError(f"Library name collision: {source} and {copied[destination]}")
         else:
-            shutil.copyfile(source, destination)
-            destination.chmod(0o755)
+            stage_binary(source, destination)
             copied[destination] = source
-            queue.append((destination, source))
         return destination
 
     for line in manifest.read_text().splitlines():
@@ -147,6 +194,17 @@ def bundle(root, manifest):
             if link.is_symlink() and link.readlink() == Path(destination.name):
                 continue
             link.symlink_to(destination.name)
+
+    if gstreamer:
+        plugins = lib / "gstreamer-1.0"
+        plugins.mkdir()
+        for name in GST_REQUIRED + GST_OPTIONAL:
+            filename = f"libgst{name}.dylib"
+            source = gstreamer / "lib/gstreamer-1.0" / filename
+            if name in GST_REQUIRED or source.is_file():
+                stage_binary(source.resolve(), plugins / filename)
+        stage_binary((gstreamer / "libexec/gstreamer-1.0/gst-plugin-scanner").resolve(),
+                     lib / "gst-plugin-scanner")
 
     while queue:
         target, source = queue.popleft()
@@ -195,8 +253,11 @@ if __name__ == "__main__":
     mode = sys.argv[1]
     if mode == "configure":
         configure_dlopen(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif mode == "configure-gstreamer":
+        configure_gstreamer(Path(sys.argv[2]))
     elif mode == "bundle":
-        bundle(Path(sys.argv[2]).resolve(), Path(sys.argv[3]))
+        gstreamer = Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else None
+        bundle(Path(sys.argv[2]).resolve(), Path(sys.argv[3]), gstreamer)
     elif mode == "audit":
         audit(Path(sys.argv[2]).resolve(), include_gptk=True)
     else:
