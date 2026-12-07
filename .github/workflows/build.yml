@@ -1,6 +1,6 @@
 name: Build WineForge
 
-on:
+'on':
   workflow_dispatch:
     inputs:
       wine_ref:
@@ -88,14 +88,14 @@ jobs:
           set -euo pipefail
           mkdir -p "$BUILD_DIR"
           cd "$BUILD_DIR"
-          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/local/opt/ffmpeg/lib/pkgconfig:/usr/local/opt/freetype/lib/pkgconfig:/usr/local/opt/gnutls/lib/pkgconfig:/usr/local/opt/sdl2/lib/pkgconfig"
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/local/opt/ffmpeg/lib/pkgconfig:/usr/local/opt/freetype/lib/pkgconfig:/usr/local/opt/gnutls/lib/pkgconfig:/usr/local/opt/sdl2/lib/pkgconfig:/usr/local/opt/gstreamer/lib/pkgconfig"
           export LDFLAGS="-Wl,-headerpad_max_install_names -L/usr/local/lib -L/usr/local/opt/molten-vk/lib"
           export CFLAGS="-O2 -g0" CROSSCFLAGS="-O2 -g0"
           # Use MoltenVK directly so the runtime needs no external Vulkan ICD manifest.
           export ac_cv_lib_soname_vulkan=
           "$SOURCE_DIR/configure" \
             --build=x86_64-apple-darwin --enable-archs=i386,x86_64 \
-            --prefix=/opt/wineforge --disable-tests --disable-winedbg \
+            --prefix=/opt/wineforge --disable-tests --disable-winedbg --disable-winemenubuilder \
             --without-alsa --without-capi --with-coreaudio --with-cups \
             --without-dbus --with-ffmpeg --without-fontconfig --with-freetype \
             --with-gettext --without-gettextpo --without-gphoto --with-gnutls \
@@ -103,8 +103,9 @@ jobs:
             --with-mingw --without-netapi --with-opencl --without-opengl \
             --without-oss --with-pcap --without-pcsclite --with-pthread \
             --without-pulse --without-sane --with-sdl --without-udev \
-            --without-usb --without-v4l2 --with-vulkan --without-wayland --without-x
+            --without-usb --without-v4l2 --without-vulkan --without-wayland --without-x
           python3 "$BUNDLER" configure include/config.h "$DLOPEN_MANIFEST"
+          python3 "$BUNDLER" configure-gstreamer "$SOURCE_DIR/dlls/winegstreamer/unixlib.c"
 
       - name: Compile and install WineForge
         env:
@@ -116,7 +117,37 @@ jobs:
           mkdir -p "$(dirname "$INSTALL_DIR")"
           mv "$BUILD_DIR/dest/opt/wineforge" "$INSTALL_DIR"
           test -f "$INSTALL_DIR/lib/wine/x86_64-windows/winemenubuilder.exe"
-          python3 "$BUNDLER" bundle "$INSTALL_DIR" "$DLOPEN_MANIFEST"
+          test -f "$INSTALL_DIR/lib/wine/x86_64-unix/winegstreamer.so"
+
+          cat > "$RUNNER_TEMP/gst-probe.c" <<'C'
+          #include <gst/gst.h>
+
+          int main(void)
+          {
+              const char *names[] = {"qtdemux", "avdec_h264", "avdec_aac"};
+              gst_init(NULL, NULL);
+              for (unsigned int i = 0; i < G_N_ELEMENTS(names); ++i)
+              {
+                  GstElement *element = gst_element_factory_make(names[i], NULL);
+                  if (!element)
+                  {
+                      g_printerr("Could not load GStreamer element %s\n", names[i]);
+                      return 1;
+                  }
+                  g_print("Loaded GStreamer element %s\n", names[i]);
+                  gst_object_unref(element);
+              }
+              return 0;
+          }
+          C
+          gstreamer="$(brew --prefix gstreamer)"
+          export PKG_CONFIG_PATH="$gstreamer/lib/pkgconfig:/usr/local/lib/pkgconfig"
+          read -r -a gst_flags <<< "$(pkg-config --cflags --libs gstreamer-1.0)"
+          clang -arch x86_64 -Wl,-headerpad_max_install_names "$RUNNER_TEMP/gst-probe.c" \
+            "${gst_flags[@]}" -o "$INSTALL_DIR/lib/gst-probe"
+          python3 "$BUNDLER" bundle "$INSTALL_DIR" "$DLOPEN_MANIFEST" "$gstreamer"
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          mv "$INSTALL_DIR/lib/gst-probe" "$GITHUB_WORKSPACE/artifacts/"
 
       - name: Set up GPTK and DXMT runtime selection
         id: runtime
@@ -240,7 +271,7 @@ jobs:
           {
             printf 'Source: https://github.com/Alien4042x/WineForge/tree/%s\n' "$commit"
             printf 'Version: %s\nGPTK: %s\nDefault launcher backend: D3DMetal\n' "$version" "$gptk"
-            printf 'Vulkan: MoltenVK\nMultimedia: FFmpeg\n'
+            printf 'Vulkan: MoltenVK\nMultimedia: FFmpeg and GStreamer\n'
             printf 'Configured dlopen libraries:\n'
             cut -f 1 "$DLOPEN_MANIFEST"
           } > "$metadata/build-info.txt"
@@ -336,8 +367,20 @@ jobs:
           mkdir -p "$smoke/home" "$smoke/empty"
           tar -xzf "$PACKAGE_NAME.tar.gz" -C "$smoke"
           cp font-x86_64.exe font-i686.exe "$smoke/"
+          cp gst-probe "$smoke/install/lib/"
+          chmod 755 "$smoke/install/lib/gst-probe"
           [[ -z "$(/usr/bin/find "$smoke/install" -xattrname com.apple.quarantine -print)" ]]
           python3 "$BUNDLER" audit "$smoke/install"
+          portable="$smoke/install/lib/portable"
+          /usr/bin/env -i PATH=/usr/bin:/bin HOME="$smoke/home" \
+            GST_PLUGIN_SYSTEM_PATH_1_0="$portable/gstreamer-1.0" \
+            GST_PLUGIN_SCANNER_1_0="$portable/gst-plugin-scanner" \
+            GST_REGISTRY_1_0="$smoke/gst-registry.bin" DYLD_FALLBACK_LIBRARY_PATH="$smoke/empty" \
+            "$smoke/install/lib/gst-probe" > "$smoke/gstreamer.log" 2>&1 || {
+              cat "$smoke/gstreamer.log"
+              exit 1
+            }
+          cat "$smoke/gstreamer.log"
           for path in lib/wine/x86_64-unix/ntdll.so \
                       lib/wine/x86_64-windows/wineboot.exe share/wine/wine.inf \
                       lib/wine/{x86_64,i386}-windows/{ntdll,kernel32,kernelbase}.dll; do
