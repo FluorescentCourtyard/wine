@@ -143,7 +143,9 @@ jobs:
           gstreamer="$(brew --prefix gstreamer)"
           export PKG_CONFIG_PATH="$gstreamer/lib/pkgconfig:/usr/local/lib/pkgconfig"
           read -r -a gst_flags <<< "$(pkg-config --cflags --libs gstreamer-1.0)"
-          clang -arch x86_64 -Wl,-headerpad_max_install_names "$RUNNER_TEMP/gst-probe.c" \
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          xcrun --sdk macosx clang -arch x86_64 -isysroot "$sdk" \
+            -Wl,-headerpad_max_install_names "$RUNNER_TEMP/gst-probe.c" \
             "${gst_flags[@]}" -o "$INSTALL_DIR/lib/gst-probe"
           python3 "$BUNDLER" bundle "$INSTALL_DIR" "$DLOPEN_MANIFEST" "$gstreamer"
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
@@ -400,6 +402,10 @@ jobs:
           smoke="$RUNNER_TEMP/relocated WineForge"
           mkdir -p "$smoke/home" "$smoke/empty"
           tar -xzf "$PACKAGE_NAME.tar.gz" -C "$smoke"
+          (
+            cd "$smoke/install/share/wine/mono"
+            shasum -a 256 -c "../../wineforge/wine-mono.sha256"
+          )
           cp font-x86_64.exe font-i686.exe "$smoke/"
           cp gst-probe "$smoke/install/lib/"
           chmod 755 "$smoke/install/lib/gst-probe"
@@ -441,7 +447,7 @@ jobs:
               "HOME": str(root / "home"),
               "TMPDIR": os.environ["RUNNER_TEMP"],
               "WINEPREFIX": str(root / "prefix"),
-              "WINEDLLOVERRIDES": "mscoree,mshtml=",
+              "WINEDLLOVERRIDES": "mshtml=",
               "WINEDEBUG": "err+all,warn+module",
               "DYLD_FALLBACK_LIBRARY_PATH": str(root / "empty"),
               "DYLD_PRINT_LIBRARIES": "1",
@@ -477,6 +483,10 @@ jobs:
               boot = wine("wineboot", "--init")
               if re.search(r"Error running .*winemenubuilder\.exe", boot, re.I):
                   raise SystemExit(boot[-12000:])
+              mono = root / "prefix/drive_c/windows/mono/mono-2.0/bin"
+              if not any(mono.glob("libmono-2.0*.dll")):
+                  report(root / "wineboot.log")
+                  raise SystemExit("Wine Mono was not installed into the fresh prefix.")
               for arch in ("x86_64", "i686"):
                   log = wine(f"font-{arch}.exe")
                   if "Wine cannot find the FreeType" in boot + log or not re.search(
