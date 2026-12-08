@@ -95,7 +95,7 @@ jobs:
           export ac_cv_lib_soname_vulkan=
           "$SOURCE_DIR/configure" \
             --build=x86_64-apple-darwin --enable-archs=i386,x86_64 \
-            --prefix=/opt/wineforge --disable-tests --disable-winedbg --disable-winemenubuilder \
+            --prefix=/opt/wineforge --disable-tests --disable-winedbg \
             --without-alsa --without-capi --with-coreaudio --with-cups \
             --without-dbus --with-ffmpeg --without-fontconfig --with-freetype \
             --with-gettext --without-gettextpo --without-gphoto --with-gnutls \
