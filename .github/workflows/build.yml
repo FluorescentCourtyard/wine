@@ -21,6 +21,10 @@ name: Build WineForge
       gptk_sha256:
         description: SHA-256 of the authorized GPTK runtime archive. Leave blank for a local runtime.
         type: string
+      publish_release:
+        description: Publish the tested WineForge archive to this repository's Releases
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -524,3 +528,38 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: ${{ inputs.artifact_retention }}
+  
+  publish-release:
+    needs: [build, test-rosetta]
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      PACKAGE_NAME: ${{ needs.build.outputs.package_name }}
+
+    steps:
+      - name: Download the tested WineForge artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.PACKAGE_NAME }}
+          path: release-assets
+
+      - name: Publish the GitHub Release
+        shell: bash
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="$PACKAGE_NAME.tar.gz"
+          checksum="$archive.sha256"
+          sha256sum --check --strict "$checksum"
+
+          tag="$PACKAGE_NAME-run.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          notes="$(printf 'WineForge build tested on Apple Silicon with Rosetta.\n\n[GitHub Actions run](%s)\n' "$run_url")"
+          gh release create "$tag" "$archive" "$checksum" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$PACKAGE_NAME" --notes "$notes" --latest=false    
